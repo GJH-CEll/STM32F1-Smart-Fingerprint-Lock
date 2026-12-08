@@ -1,4 +1,4 @@
-/* USER CODE BEGIN Header */
+﻿/* USER CODE BEGIN Header */
 /**
   ******************************************************************************
   * @file           : main.c
@@ -28,6 +28,9 @@
 #include "door_lock.h"
 #include "ui.h"
 #include "rc522.h"
+#include "bluetooth.h"
+#include "as608.h"
+#include "fingerprint.h"
 #include <string.h>
 /* USER CODE END Includes */
 
@@ -54,6 +57,8 @@ static uint32_t last_rfid_tick;
 static uint8_t card_present;
 static uint8_t authorized_uid[4];
 static uint8_t authorized;
+static uint8_t fingerprint_ready;
+static uint8_t finger_present;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -105,17 +110,20 @@ int main(void)
 
   UI_Init();
 
-  rfid_ready = RC522_Init();
-  if (rfid_ready)
-  {
-    UI_ShowInput(0);
-  }
-  else
+  Bluetooth_Init();
+
+  rfid_ready = MFRC522_Init();
+  if (!rfid_ready)
   {
     UI_ShowRfidError();
     HAL_Delay(1500);
-    UI_ShowInput(0);
   }
+
+  fingerprint_ready = Fingerprint_Init();
+  UI_ShowFingerprintStatus(fingerprint_ready, ValidN, AS608Addr);
+  HAL_Delay(1500);
+
+  UI_ShowInput(0);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -129,6 +137,14 @@ int main(void)
 
     if (key != '\0')
     {
+      if (key == 'B')
+      {
+        (void)Fingerprint_Add();
+        finger_present = Fingerprint_IsFingerPresent();
+        UI_ShowInput(0);
+        continue;
+      }
+
       Password_Event event = Password_HandleKey(key);
 
       if (event == PASSWORD_EVENT_OK)
@@ -156,7 +172,7 @@ int main(void)
 
       last_rfid_tick = HAL_GetTick();
 
-      if (RC522_ReadCardUID(uid, &uid_len))
+      if (MFRC522_ReadCardUID(uid, &uid_len))
       {
         if (!card_present)
         {
@@ -189,6 +205,69 @@ int main(void)
       else
       {
         card_present = 0;
+      }
+    }
+
+    {
+      char bt_line[BT_RX_LEN];
+
+      if (Bluetooth_ReadLine(bt_line, sizeof(bt_line)))
+      {
+        if (Password_VerifyText(bt_line))
+        {
+          UI_ShowBluetoothOk();
+          Bluetooth_SendString("OK\r\n");
+          HAL_Delay(500);
+          DoorLock_Unlock();
+          UI_ShowInput(0);
+        }
+        else
+        {
+          UI_ShowBluetoothDenied();
+          Bluetooth_SendString("ERR\r\n");
+          HAL_Delay(1500);
+          UI_ShowInput(0);
+        }
+      }
+    }
+
+    if (fingerprint_ready)
+    {
+      if (Fingerprint_IsFingerPresent())
+      {
+        if (!finger_present)
+        {
+          uint16_t fp_id;
+          uint16_t fp_score;
+          uint8_t fp_result;
+
+          finger_present = 1;
+          fp_result = Fingerprint_TryUnlock(&fp_id, &fp_score);
+
+          if (fp_result == FP_OK)
+          {
+            UI_ShowFingerprintOk(fp_id, fp_score);
+            HAL_Delay(500);
+            DoorLock_Unlock();
+            UI_ShowInput(0);
+          }
+          else if (fp_result == FP_NO_MATCH)
+          {
+            UI_ShowFingerprintDenied();
+            HAL_Delay(1500);
+            UI_ShowInput(0);
+          }
+          else
+          {
+            UI_ShowFingerprintError("TRY AGAIN");
+            HAL_Delay(1500);
+            UI_ShowInput(0);
+          }
+        }
+      }
+      else
+      {
+        finger_present = 0;
       }
     }
   }

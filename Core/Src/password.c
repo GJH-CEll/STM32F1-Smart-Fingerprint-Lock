@@ -29,6 +29,16 @@ uint8_t Password_GetLength(void)
   return input_length;
 }
 
+uint8_t Password_VerifyText(const char *text)
+{
+  if (text == NULL)
+  {
+    return 0;
+  }
+
+  return ((strlen(text) == PASSWORD_LENGTH) && (strcmp(text, password) == 0)) ? 1U : 0U;
+}
+
 static int Password_IsCorrect(void)
 {
   if (input_length != PASSWORD_LENGTH)

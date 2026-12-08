@@ -8,6 +8,8 @@
 - 0.96 寸 SSD1306 OLED 状态显示
 - 舵机开锁、蜂鸣器提示
 - RC522 RFID 刷卡开锁
+- HC-08 蓝牙开锁
+- AS608 指纹识别与录入
 
 当前密码：
 
@@ -23,6 +25,24 @@ RFID：
 - 同一张卡再次刷卡显示 `ACCESS OK` 并开锁
 - 其他卡显示 `DENIED`，不开锁
 - 授权卡号目前保存在 RAM，掉电后重新上电会重新绑定第一张卡
+
+蓝牙 HC-08：
+
+- USART1：PA9=TX，PA10=RX，9600 8N1
+- 手机蓝牙串口发送当前密码 `456789` 并加换行，或发送 `456789\r:`
+- 密码正确 OLED 显示 `BLUETOOTH / UNLOCK OK`，手机收到 `OK`
+
+指纹 AS608：
+
+- USART2：PA2=TX，PA3=RX，57600 8N1
+- WAK：PA1
+- 密码输入界面按 `B` 进入指纹录入，同一手指按两次
+- 指纹识别成功后 OLED 显示 `FP MATCH` 并开锁
+
+## 硬件文件
+
+- `hardware/ProPrj_SmartLock_2026-12-07.epro2`：开发板 PCB 工程（EasyEDA Pro）
+- PCB 原理图中的所有模块引脚定义已写入 `Core/Src` 下各驱动文件
 
 ## 硬件引脚（根据 PCB 原理图）
 
@@ -45,6 +65,11 @@ RFID：
 | RC522 MOSI | PB12 |
 | RC522 MISO | PB13 |
 | RC522 RST | PA8 |
+| HC-08 RXD | PA9 / USART1_TX |
+| HC-08 TXD | PA10 / USART1_RX |
+| AS608 TX | PA3 / USART2_RX |
+| AS608 RX | PA2 / USART2_TX |
+| AS608 WAK | PA1 |
 
 由于 R1/PB11 已弃用，顶行 `1 2 3 A` 不可用，当前可用按键为：
 
@@ -65,6 +90,9 @@ RFID：
 - `Core/Inc/oledfont.h`：6×8 / 8×16 ASCII 字库
 - `Core/Src/ui.c`：OLED 界面（开机、密码、错误、开锁、RFID）
 - `Core/Src/rc522.c`：RC522 软件 SPI 驱动与卡片 UID 读取
+- `Core/Src/bluetooth.c`：HC-08 USART1 接收与密码校验
+- `Core/Src/as608.c`：AS608 USART2 协议驱动
+- `Core/Src/fingerprint.c`：指纹开锁与录入流程
 - `Core/Src/main.c`：初始化与主循环
 
 ## VSCode 编译与烧录
@@ -78,7 +106,6 @@ RFID：
 ## 后续计划
 
 - 双 6 位密码 + 虚位密码
-- AS608 指纹管理
-- HC-08 蓝牙开锁
+- 指纹删除/查询/修改
 - RTC 时钟与文件系统存储
-- RFID 卡号持久化保存
+- RFID 卡号、密码、指纹配置持久化保存

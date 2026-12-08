@@ -21,6 +21,7 @@ void Password_Init(void);
 Password_Event Password_HandleKey(char key);
 void Password_Reset(void);
 uint8_t Password_GetLength(void);
+uint8_t Password_VerifyText(const char *text);
 
 #ifdef __cplusplus
 }

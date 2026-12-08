@@ -1,335 +1,45 @@
 #include "rc522.h"
-#include <string.h>
 
 /*
- * RC522 on the custom PCB:
+ * RC522 driver ported from the reference project:
+ * https://gitee.com/turn-into-dust/stm32-f4-smart-fingerprint-lock
+ *
+ * PCB pins:
  *   CS   -> PB15
  *   SCK  -> PB14
  *   MOSI -> PB12
  *   MISO -> PB13
  *   RST  -> PA8
- *
- * The pin order does not match the STM32 SPI2 alternate-function mapping,
- * so software SPI is used.
  */
 
-#define RC522_CS_LOW()    (GPIOB->BRR  = GPIO_PIN_15)
-#define RC522_CS_HIGH()   (GPIOB->BSRR = GPIO_PIN_15)
-#define RC522_SCK_LOW()   (GPIOB->BRR  = GPIO_PIN_14)
-#define RC522_SCK_HIGH()  (GPIOB->BSRR = GPIO_PIN_14)
-#define RC522_MOSI_LOW()  (GPIOB->BRR  = GPIO_PIN_12)
+#define MFRC522_CS(x)     ((x) ? (GPIOB->BSRR = GPIO_PIN_15) : (GPIOB->BRR = GPIO_PIN_15))
+#define MFRC522_RST(x)    ((x) ? (GPIOA->BSRR = GPIO_PIN_8)  : (GPIOA->BRR = GPIO_PIN_8))
+
 #define RC522_MOSI_HIGH() (GPIOB->BSRR = GPIO_PIN_12)
+#define RC522_MOSI_LOW()  (GPIOB->BRR  = GPIO_PIN_12)
+#define RC522_SCK_HIGH()  (GPIOB->BSRR = GPIO_PIN_14)
+#define RC522_SCK_LOW()   (GPIOB->BRR  = GPIO_PIN_14)
 #define RC522_MISO_READ() ((GPIOB->IDR & GPIO_PIN_13) != 0U)
 
-#define RC522_RST_LOW()   (GPIOA->BRR  = GPIO_PIN_8)
-#define RC522_RST_HIGH()  (GPIOA->BSRR = GPIO_PIN_8)
-
-/* RC522 registers */
-#define CommandReg        0x01
-#define ComIEnReg         0x02
-#define ComIrqReg         0x04
-#define ErrorReg          0x06
-#define FIFODataReg       0x09
-#define FIFOLevelReg      0x0A
-#define ControlReg        0x0C
-#define BitFramingReg     0x0D
-#define CollReg           0x0E
-#define ModeReg           0x11
-#define TxControlReg      0x14
-#define TxASKReg          0x15
-#define TModeReg          0x2A
-#define TPrescalerReg     0x2B
-#define TReloadRegH       0x2C
-#define TReloadRegL       0x2D
-#define VersionReg        0x37
-
-/* RC522 commands */
-#define PCD_IDLE          0x00
-#define PCD_TRANSCEIVE    0x0C
-#define PCD_RESETPHASE    0x0F
-
-/* PICC commands */
-#define PICC_REQIDL       0x26
-#define PICC_ANTICOLL     0x93
-#define PICC_SELECTTAG    0x93
-#define PICC_HALT         0x50
-
-#define MI_OK             0
-#define MI_NOTAGERR       1
-#define MI_ERR            2
-
-static void RC522_Delay(void)
+static void RC522_DelayUs(uint16_t us)
 {
-  for (volatile uint8_t i = 0; i < 2; i++)
+  for (volatile uint32_t i = 0; i < ((uint32_t)us * 8U); i++)
   {
     __NOP();
   }
 }
 
-static uint8_t SPI_Transfer(uint8_t data)
-{
-  uint8_t rx = 0;
-
-  for (uint8_t i = 0; i < 8; i++)
-  {
-    if (data & 0x80U)
-    {
-      RC522_MOSI_HIGH();
-    }
-    else
-    {
-      RC522_MOSI_LOW();
-    }
-
-    RC522_Delay();
-    RC522_SCK_HIGH();
-    RC522_Delay();
-
-    rx <<= 1;
-    if (RC522_MISO_READ())
-    {
-      rx |= 1U;
-    }
-
-    RC522_SCK_LOW();
-    RC522_Delay();
-    data <<= 1;
-  }
-
-  return rx;
-}
-
-static void RC522_WriteReg(uint8_t reg, uint8_t value)
-{
-  RC522_CS_LOW();
-  SPI_Transfer((uint8_t)((reg << 1) & 0x7EU));
-  SPI_Transfer(value);
-  RC522_CS_HIGH();
-}
-
-static uint8_t RC522_ReadReg(uint8_t reg)
-{
-  uint8_t value;
-
-  RC522_CS_LOW();
-  SPI_Transfer((uint8_t)(((reg << 1) & 0x7EU) | 0x01U));
-  value = SPI_Transfer(0x00);
-  RC522_CS_HIGH();
-
-  return value;
-}
-
-static void RC522_SetBitMask(uint8_t reg, uint8_t mask)
-{
-  RC522_WriteReg(reg, (uint8_t)(RC522_ReadReg(reg) | mask));
-}
-
-static void RC522_ClearBitMask(uint8_t reg, uint8_t mask)
-{
-  RC522_WriteReg(reg, (uint8_t)(RC522_ReadReg(reg) & (uint8_t)~mask));
-}
-
-static void RC522_AntennaOn(void)
-{
-  uint8_t value = RC522_ReadReg(TxControlReg);
-
-  if ((value & 0x03U) != 0x03U)
-  {
-    RC522_WriteReg(TxControlReg, (uint8_t)(value | 0x03U));
-  }
-}
-
-static uint8_t RC522_ToCard(uint8_t command,
-                            uint8_t *sendData,
-                            uint8_t sendLen,
-                            uint8_t *backData,
-                            uint16_t *backBits)
-{
-  uint8_t status = MI_ERR;
-  uint8_t irqEn = 0x00;
-  uint8_t waitIRq = 0x00;
-  uint8_t lastBits;
-  uint8_t n;
-  uint16_t i;
-
-  if (command == PCD_TRANSCEIVE)
-  {
-    irqEn = 0x12;
-    waitIRq = 0x10;
-  }
-
-  RC522_WriteReg(CommandReg, PCD_IDLE);
-  RC522_WriteReg(ComIEnReg, (uint8_t)(irqEn | 0x80U));
-  RC522_ClearBitMask(ComIrqReg, 0x80U);
-  RC522_SetBitMask(FIFOLevelReg, 0x80U);
-
-  for (i = 0; i < sendLen; i++)
-  {
-    RC522_WriteReg(FIFODataReg, sendData[i]);
-  }
-
-  RC522_WriteReg(CommandReg, command);
-
-  if (command == PCD_TRANSCEIVE)
-  {
-    RC522_SetBitMask(BitFramingReg, 0x80U);
-  }
-
-  i = 2000;
-  do
-  {
-    n = RC522_ReadReg(ComIrqReg);
-    i--;
-  } while ((i != 0) && !(n & 0x01U) && !(n & waitIRq));
-
-  RC522_ClearBitMask(BitFramingReg, 0x80U);
-
-  if (i != 0)
-  {
-    if (!(RC522_ReadReg(ErrorReg) & 0x1BU))
-    {
-      status = MI_OK;
-
-      if (n & irqEn & 0x01U)
-      {
-        status = MI_NOTAGERR;
-      }
-
-      if (command == PCD_TRANSCEIVE)
-      {
-        n = RC522_ReadReg(FIFOLevelReg);
-        lastBits = (uint8_t)(RC522_ReadReg(ControlReg) & 0x07U);
-
-        if (lastBits)
-        {
-          *backBits = (uint16_t)((n - 1U) * 8U + lastBits);
-        }
-        else
-        {
-          *backBits = (uint16_t)(n * 8U);
-        }
-
-        if (n == 0)
-        {
-          n = 1;
-        }
-        if (n > 16)
-        {
-          n = 16;
-        }
-
-        for (i = 0; i < n; i++)
-        {
-          backData[i] = RC522_ReadReg(FIFODataReg);
-        }
-      }
-    }
-    else
-    {
-      status = MI_ERR;
-    }
-  }
-
-  return status;
-}
-
-static uint8_t RC522_Request(uint8_t reqMode, uint8_t *tagType)
-{
-  uint8_t status;
-  uint16_t backBits;
-
-  RC522_WriteReg(BitFramingReg, 0x07U);
-  tagType[0] = reqMode;
-
-  status = RC522_ToCard(PCD_TRANSCEIVE, tagType, 1, tagType, &backBits);
-
-  if ((status != MI_OK) || (backBits != 0x10U))
-  {
-    status = MI_ERR;
-  }
-
-  return status;
-}
-
-static uint8_t RC522_Anticoll(uint8_t *serNum)
-{
-  uint8_t status;
-  uint8_t i;
-  uint8_t bcc;
-  uint16_t unLen;
-
-  RC522_WriteReg(BitFramingReg, 0x00U);
-  serNum[0] = PICC_ANTICOLL;
-  serNum[1] = 0x20U;
-  RC522_ClearBitMask(CollReg, 0x80U);
-
-  status = RC522_ToCard(PCD_TRANSCEIVE, serNum, 2, serNum, &unLen);
-
-  if (status == MI_OK)
-  {
-    bcc = 0;
-    for (i = 0; i < 4; i++)
-    {
-      bcc ^= serNum[i];
-    }
-
-    if (bcc != serNum[4])
-    {
-      status = MI_ERR;
-    }
-  }
-
-  return status;
-}
-
-static uint8_t RC522_SelectTag(uint8_t *serNum)
-{
-  uint8_t buf[9];
-  uint8_t i;
-  uint8_t status;
-  uint16_t unLen;
-
-  buf[0] = PICC_SELECTTAG;
-  buf[1] = 0x70U;
-
-  for (i = 0; i < 5; i++)
-  {
-    buf[i + 2] = serNum[i];
-  }
-
-  buf[7] = 0;
-  for (i = 2; i < 7; i++)
-  {
-    buf[7] ^= buf[i];
-  }
-
-  status = RC522_ToCard(PCD_TRANSCEIVE, buf, 9, buf, &unLen);
-
-  return status;
-}
-
-static void RC522_Halt(void)
-{
-  uint8_t buf[4];
-  uint16_t unLen;
-
-  buf[0] = PICC_HALT;
-  buf[1] = 0x00U;
-  RC522_ToCard(PCD_TRANSCEIVE, buf, 2, buf, &unLen);
-}
-
-uint8_t RC522_Init(void)
+static void STM32_SPI3_Init(void)
 {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
-  uint8_t version;
 
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
-  RC522_CS_HIGH();
+  MFRC522_CS(1);
   RC522_SCK_LOW();
   RC522_MOSI_LOW();
-  RC522_RST_HIGH();
+  MFRC522_RST(1);
 
   GPIO_InitStruct.Pin = GPIO_PIN_12 | GPIO_PIN_14 | GPIO_PIN_15;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
@@ -339,7 +49,7 @@ uint8_t RC522_Init(void)
 
   GPIO_InitStruct.Pin = GPIO_PIN_13;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   GPIO_InitStruct.Pin = GPIO_PIN_8;
@@ -347,45 +57,479 @@ uint8_t RC522_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+}
 
-  RC522_RST_LOW();
+static void SPI3_Send(uint8_t val)
+{
+  RC522_SCK_LOW();
+
+  for (uint8_t i = 0; i < 8; i++)
+  {
+    if (val & (1U << (7 - i)))
+    {
+      RC522_MOSI_HIGH();
+    }
+    else
+    {
+      RC522_MOSI_LOW();
+    }
+
+    RC522_DelayUs(5);
+    RC522_SCK_HIGH();
+    RC522_DelayUs(5);
+    (void)RC522_MISO_READ();
+    RC522_SCK_LOW();
+  }
+}
+
+static uint8_t SPI3_Receive(void)
+{
+  uint8_t recv_data = 0;
+
+  RC522_SCK_LOW();
+
+  for (uint8_t i = 0; i < 8; i++)
+  {
+    RC522_MOSI_LOW();
+    RC522_DelayUs(5);
+    RC522_SCK_HIGH();
+    RC522_DelayUs(5);
+
+    if (RC522_MISO_READ())
+    {
+      recv_data |= (uint8_t)(1U << (7 - i));
+    }
+
+    RC522_SCK_LOW();
+  }
+
+  return recv_data;
+}
+
+void Write_MFRC522(uint8_t addr, uint8_t val)
+{
+  MFRC522_CS(0);
+  SPI3_Send((uint8_t)((addr << 1) & 0x7E));
+  SPI3_Send(val);
+  MFRC522_CS(1);
+}
+
+uint8_t Read_MFRC522(uint8_t addr)
+{
+  uint8_t val;
+
+  MFRC522_CS(0);
+  SPI3_Send((uint8_t)(((addr << 1) & 0x7E) | 0x80));
+  val = SPI3_Receive();
+  MFRC522_CS(1);
+
+  return val;
+}
+
+void SetBitMask(uint8_t reg, uint8_t mask)
+{
+  uint8_t tmp = Read_MFRC522(reg);
+  Write_MFRC522(reg, (uint8_t)(tmp | mask));
+}
+
+void ClearBitMask(uint8_t reg, uint8_t mask)
+{
+  uint8_t tmp = Read_MFRC522(reg);
+  Write_MFRC522(reg, (uint8_t)(tmp & (uint8_t)~mask));
+}
+
+void AntennaOn(void)
+{
+  uint8_t temp = Read_MFRC522(TxControlReg);
+
+  if ((temp & 0x03U) == 0)
+  {
+    SetBitMask(TxControlReg, 0x03U);
+  }
+}
+
+void AntennaOff(void)
+{
+  ClearBitMask(TxControlReg, 0x03U);
+}
+
+void MFRC522_Reset(void)
+{
+  MFRC522_RST(1);
+  HAL_Delay(1);
+  MFRC522_RST(0);
+  HAL_Delay(1);
+  MFRC522_RST(1);
+  HAL_Delay(1);
+
+  Write_MFRC522(CommandReg, PCD_RESETPHASE);
+}
+
+void MFRC522_Initializtion(void)
+{
+  STM32_SPI3_Init();
+  MFRC522_Reset();
   HAL_Delay(10);
-  RC522_RST_HIGH();
-  HAL_Delay(50);
 
-  RC522_WriteReg(CommandReg, PCD_RESETPHASE);
-  HAL_Delay(50);
+  Write_MFRC522(TModeReg, 0x8D);
+  Write_MFRC522(TPrescalerReg, 0x3E);
+  Write_MFRC522(TReloadRegL, 0x32);
+  Write_MFRC522(TReloadRegH, 0x00);
+  Write_MFRC522(TxASKReg, 0x40);
+  Write_MFRC522(ModeReg, 0x3D);
+  Write_MFRC522(CommandReg, 0x00);
 
-  RC522_WriteReg(TModeReg, 0x8DU);
-  RC522_WriteReg(TPrescalerReg, 0x3EU);
-  RC522_WriteReg(TReloadRegL, 30);
-  RC522_WriteReg(TReloadRegH, 0);
-  RC522_WriteReg(TxASKReg, 0x40U);
-  RC522_WriteReg(ModeReg, 0x3DU);
-  RC522_AntennaOn();
+  AntennaOn();
+}
 
-  version = RC522_ReadReg(VersionReg);
+uint8_t MFRC522_ToCard(uint8_t command, uint8_t *sendData, uint8_t sendLen,
+                       uint8_t *backData, uint16_t *backLen)
+{
+  uint8_t status = MI_ERR;
+  uint8_t irqEn = 0x00;
+  uint8_t waitIRq = 0x00;
+  uint8_t lastBits;
+  uint8_t n;
+  uint16_t i;
+
+  switch (command)
+  {
+    case PCD_AUTHENT:
+      irqEn = 0x12;
+      waitIRq = 0x10;
+      break;
+
+    case PCD_TRANSCEIVE:
+      irqEn = 0x77;
+      waitIRq = 0x30;
+      break;
+
+    default:
+      break;
+  }
+
+  Write_MFRC522(ComIEnReg, (uint8_t)(irqEn | 0x80));
+  ClearBitMask(ComIrqReg, 0x80);
+  SetBitMask(FIFOLevelReg, 0x80);
+  Write_MFRC522(CommandReg, PCD_IDLE);
+
+  for (i = 0; i < sendLen; i++)
+  {
+    Write_MFRC522(FIFODataReg, sendData[i]);
+  }
+
+  Write_MFRC522(CommandReg, command);
+
+  if (command == PCD_TRANSCEIVE)
+  {
+    SetBitMask(BitFramingReg, 0x80);
+  }
+
+  i = 2000;
+  do
+  {
+    n = Read_MFRC522(ComIrqReg);
+    i--;
+  } while ((i != 0) && !(n & 0x01U) && !(n & waitIRq));
+
+  ClearBitMask(BitFramingReg, 0x80);
+
+  if (i != 0)
+  {
+    if (!(Read_MFRC522(ErrorReg) & 0x1BU))
+    {
+      if (n & irqEn & 0x01U)
+      {
+        status = MI_NOTAGERR;
+      }
+
+      if (command == PCD_TRANSCEIVE)
+      {
+        n = Read_MFRC522(FIFOLevelReg);
+        lastBits = (uint8_t)(Read_MFRC522(ControlReg) & 0x07U);
+
+        if (lastBits != 0)
+        {
+          *backLen = (uint16_t)((n - 1U) * 8U + lastBits);
+        }
+        else
+        {
+          *backLen = (uint16_t)(n * 8U);
+        }
+
+        if (n == 0)
+        {
+          n = 1;
+        }
+        if (n > MAX_LEN)
+        {
+          n = MAX_LEN;
+        }
+
+        for (i = 0; i < n; i++)
+        {
+          backData[i] = Read_MFRC522(FIFODataReg);
+        }
+      }
+
+      status = MI_OK;
+    }
+    else
+    {
+      status = MI_ERR;
+    }
+  }
+
+  Write_MFRC522(ControlReg, 0x80);
+  Write_MFRC522(CommandReg, PCD_IDLE);
+
+  return status;
+}
+
+uint8_t MFRC522_Request(uint8_t reqMode, uint8_t *TagType)
+{
+  uint8_t status;
+  uint16_t backBits;
+
+  Write_MFRC522(BitFramingReg, 0x07);
+  TagType[0] = reqMode;
+
+  status = MFRC522_ToCard(PCD_TRANSCEIVE, TagType, 1, TagType, &backBits);
+
+  if ((status != MI_OK) || (backBits != 0x10U))
+  {
+    status = MI_ERR;
+  }
+
+  return status;
+}
+
+uint8_t MFRC522_Anticoll(uint8_t *serNum)
+{
+  uint8_t status;
+  uint8_t i;
+  uint8_t serNumCheck = 0;
+  uint16_t unLen;
+
+  ClearBitMask(Status2Reg, 0x08);
+  ClearBitMask(CollReg, 0x80);
+  Write_MFRC522(BitFramingReg, 0x00);
+
+  serNum[0] = PICC_ANTICOLL1;
+  serNum[1] = 0x20;
+
+  status = MFRC522_ToCard(PCD_TRANSCEIVE, serNum, 2, serNum, &unLen);
+
+  if (status == MI_OK)
+  {
+    for (i = 0; i < 4; i++)
+    {
+      serNumCheck ^= serNum[i];
+    }
+
+    if (serNumCheck != serNum[i])
+    {
+      status = MI_ERR;
+    }
+  }
+
+  SetBitMask(CollReg, 0x80);
+  return status;
+}
+
+void CalulateCRC(uint8_t *pIndata, uint8_t len, uint8_t *pOutData)
+{
+  uint16_t i;
+  uint8_t n;
+
+  ClearBitMask(DivIrqReg, 0x04);
+  SetBitMask(FIFOLevelReg, 0x80);
+  Write_MFRC522(CommandReg, PCD_IDLE);
+
+  for (i = 0; i < len; i++)
+  {
+    Write_MFRC522(FIFODataReg, pIndata[i]);
+  }
+
+  Write_MFRC522(CommandReg, PCD_CALCCRC);
+
+  i = 1000;
+  do
+  {
+    n = Read_MFRC522(DivIrqReg);
+    i--;
+  } while ((i != 0) && !(n & 0x04U));
+
+  pOutData[0] = Read_MFRC522(CRCResultRegL);
+  pOutData[1] = Read_MFRC522(CRCResultRegH);
+
+  Write_MFRC522(CommandReg, PCD_IDLE);
+}
+
+uint8_t MFRC522_SelectTag(uint8_t *serNum)
+{
+  uint8_t i;
+  uint8_t status;
+  uint8_t size;
+  uint16_t recvBits;
+  uint8_t buffer[9];
+
+  buffer[0] = PICC_ANTICOLL1;
+  buffer[1] = 0x70;
+  buffer[6] = 0x00;
+
+  for (i = 0; i < 4; i++)
+  {
+    buffer[i + 2] = serNum[i];
+    buffer[6] ^= serNum[i];
+  }
+
+  CalulateCRC(buffer, 7, &buffer[7]);
+  ClearBitMask(Status2Reg, 0x08);
+
+  status = MFRC522_ToCard(PCD_TRANSCEIVE, buffer, 9, buffer, &recvBits);
+
+  if ((status == MI_OK) && (recvBits == 0x18U))
+  {
+    size = buffer[0];
+  }
+  else
+  {
+    size = 0;
+  }
+
+  return size;
+}
+
+uint8_t MFRC522_Auth(uint8_t authMode, uint8_t BlockAddr, uint8_t *Sectorkey, uint8_t *serNum)
+{
+  uint8_t status;
+  uint16_t recvBits;
+  uint8_t i;
+  uint8_t buff[12];
+
+  buff[0] = authMode;
+  buff[1] = BlockAddr;
+
+  for (i = 0; i < 6; i++)
+  {
+    buff[i + 2] = Sectorkey[i];
+  }
+
+  for (i = 0; i < 4; i++)
+  {
+    buff[i + 8] = serNum[i];
+  }
+
+  status = MFRC522_ToCard(PCD_AUTHENT, buff, 12, buff, &recvBits);
+
+  if ((status != MI_OK) || (!(Read_MFRC522(Status2Reg) & 0x08U)))
+  {
+    status = MI_ERR;
+  }
+
+  return status;
+}
+
+uint8_t MFRC522_Read(uint8_t blockAddr, uint8_t *recvData)
+{
+  uint8_t status;
+  uint16_t unLen;
+
+  recvData[0] = PICC_READ;
+  recvData[1] = blockAddr;
+  CalulateCRC(recvData, 2, &recvData[2]);
+
+  status = MFRC522_ToCard(PCD_TRANSCEIVE, recvData, 4, recvData, &unLen);
+
+  if ((status != MI_OK) || (unLen != 0x90U))
+  {
+    status = MI_ERR;
+  }
+
+  return status;
+}
+
+uint8_t MFRC522_Write(uint8_t blockAddr, uint8_t *writeData)
+{
+  uint8_t status;
+  uint16_t recvBits;
+  uint8_t i;
+  uint8_t buff[18];
+
+  buff[0] = PICC_WRITE;
+  buff[1] = blockAddr;
+  CalulateCRC(buff, 2, &buff[2]);
+
+  status = MFRC522_ToCard(PCD_TRANSCEIVE, buff, 4, buff, &recvBits);
+
+  if ((status != MI_OK) || (recvBits != 4U) || ((buff[0] & 0x0FU) != 0x0AU))
+  {
+    status = MI_ERR;
+  }
+
+  if (status == MI_OK)
+  {
+    for (i = 0; i < 16; i++)
+    {
+      buff[i] = writeData[i];
+    }
+
+    CalulateCRC(buff, 16, &buff[16]);
+    status = MFRC522_ToCard(PCD_TRANSCEIVE, buff, 18, buff, &recvBits);
+
+    if ((status != MI_OK) || (recvBits != 4U) || ((buff[0] & 0x0FU) != 0x0AU))
+    {
+      status = MI_ERR;
+    }
+  }
+
+  return status;
+}
+
+void MFRC522_Halt(void)
+{
+  uint16_t unLen;
+  uint8_t buff[4];
+
+  buff[0] = PICC_HALT;
+  buff[1] = 0;
+  CalulateCRC(buff, 2, &buff[2]);
+
+  MFRC522_ToCard(PCD_TRANSCEIVE, buff, 4, buff, &unLen);
+}
+
+uint8_t MFRC522_Init(void)
+{
+  uint8_t version;
+
+  MFRC522_Initializtion();
+  HAL_Delay(10);
+
+  version = Read_MFRC522(VersionReg);
 
   return ((version == 0x91U) || (version == 0x92U)) ? 1U : 0U;
 }
 
-uint8_t RC522_ReadCardUID(uint8_t *uid, uint8_t *uid_len)
+uint8_t MFRC522_ReadCardUID(uint8_t *uid, uint8_t *uid_len)
 {
   uint8_t tagType[2];
   uint8_t serNum[5];
   uint8_t i;
+  uint8_t size;
 
-  if (RC522_Request(PICC_REQIDL, tagType) != MI_OK)
+  if (MFRC522_Request(PICC_REQALL, tagType) != MI_OK)
   {
     return 0;
   }
 
-  if (RC522_Anticoll(serNum) != MI_OK)
+  if (MFRC522_Anticoll(serNum) != MI_OK)
   {
     return 0;
   }
 
-  if (RC522_SelectTag(serNum) != MI_OK)
+  size = MFRC522_SelectTag(serNum);
+  if (size == 0)
   {
     return 0;
   }
@@ -396,6 +540,6 @@ uint8_t RC522_ReadCardUID(uint8_t *uid, uint8_t *uid_len)
   }
   *uid_len = 4;
 
-  RC522_Halt();
+  MFRC522_Halt();
   return 1;
 }
