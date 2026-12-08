@@ -102,10 +102,3 @@ RFID：
 3. `Ctrl+Shift+P` → `Tasks: Run Task` → `STM32: Flash` 烧录
 
 如果 ST-Link 连不上，使用 `STM32: Flash (Connect under reset)`。
-
-## 后续计划
-
-- 双 6 位密码 + 虚位密码
-- 指纹删除/查询/修改
-- RTC 时钟与文件系统存储
-- RFID 卡号、密码、指纹配置持久化保存
